@@ -18,7 +18,7 @@ use crate::macos::{
     NIL, ObjcId, app, cache_snapshot, cached_snapshot, clear_snapshot_cache, ns_string,
     ns_string_to_rust, show_error_alert,
 };
-use crate::vercel::{AppSnapshot, VercelClient};
+use crate::vercel::{AppSnapshot, VercelClient, is_token_auth_error};
 
 pub(crate) const VERCEL_TOKEN_SETTINGS_URL: &str = "https://vercel.com/account/settings/tokens";
 const KEYRING_SERVICE: &str = "dev-tree";
@@ -337,16 +337,30 @@ pub(crate) fn show_settings_modal(controller: ObjcId) -> Result<()> {
             .lock()
             .unwrap()
             .clone_from(&initial_token);
-        let snapshot = match cached_snapshot() {
-            Some(snapshot) => Some(snapshot),
-            None => match initial_token.as_deref() {
-                Some(token) => {
-                    let snapshot = VercelClient::new(token)?.fetch_snapshot()?;
-                    cache_snapshot(snapshot.clone());
-                    Some(snapshot)
+        let cached = cached_snapshot();
+        let (snapshot, token_needs_update) = match initial_token.as_deref() {
+            None => (cached, false),
+            Some(token) => {
+                let client = VercelClient::new(token)?;
+                match cached {
+                    Some(snapshot) => match client.validate_token() {
+                        Ok(()) => (Some(snapshot), false),
+                        Err(err) if is_token_auth_error(&err) => {
+                            clear_snapshot_cache();
+                            (None, true)
+                        }
+                        Err(_) => (Some(snapshot), false),
+                    },
+                    None => match client.fetch_snapshot() {
+                        Ok(snapshot) => {
+                            cache_snapshot(snapshot.clone());
+                            (Some(snapshot), false)
+                        }
+                        Err(err) if is_token_auth_error(&err) => (None, true),
+                        Err(err) => return Err(err),
+                    },
                 }
-                None => None,
-            },
+            }
         };
         let window: ObjcId = msg_send![class!(NSWindow), alloc];
         let window: ObjcId = msg_send![
@@ -402,14 +416,33 @@ pub(crate) fn show_settings_modal(controller: ObjcId) -> Result<()> {
         let heading_font = settings_heading_font();
         send_void![account_label, setFont: heading_font];
         send_void![content, addSubview: account_label];
+        let no_teams_found = initial_token.is_some()
+            && snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.teams.is_empty());
+        let (token_label_text, label_color): (&str, ObjcId) = if token_needs_update {
+            (
+                "Your Vercel token is expired or invalid. Generate a new one.",
+                msg_send![class!(NSColor), systemRedColor],
+            )
+        } else if no_teams_found {
+            (
+                "No teams returned. Check token scope or team access.",
+                msg_send![class!(NSColor), systemOrangeColor],
+            )
+        } else {
+            (
+                "Vercel token (used to load teams and projects):",
+                msg_send![class!(NSColor), secondaryLabelColor],
+            )
+        };
         let label: ObjcId = msg_send![class!(NSTextField), labelWithString: ns_string(
-            "Vercel token (used to load teams and projects):"
+            token_label_text
         )];
         send_void![label, setFrame: NSRect::new(
             NSPoint::new(56.0, 504.0), NSSize::new(420.0, 20.0)
         )];
-        let secondary_color: ObjcId = msg_send![class!(NSColor), secondaryLabelColor];
-        send_void![label, setTextColor: secondary_color];
+        send_void![label, setTextColor: label_color];
         send_void![content, addSubview: label];
 
         let text_field: ObjcId = msg_send![class!(NSSecureTextField), alloc];

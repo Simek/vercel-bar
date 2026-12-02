@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow};
+use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use std::{
+    fmt,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -107,10 +109,12 @@ impl VercelClient {
         self.get_json::<UserResponse>("/v2/user", &[])?;
         // Team listing can be unavailable for tokens scoped only to personal
         // projects; personal projects should still be shown in that case.
-        let teams = self
-            .get_json::<TeamsResponse>("/v2/teams", &[("limit", "100".to_owned())])
-            .unwrap_or(TeamsResponse { teams: Vec::new() });
-
+        let teams =
+            match self.get_json::<TeamsResponse>("/v2/teams", &[("limit", "100".to_owned())]) {
+                Ok(teams) => teams,
+                Err(err) if is_token_auth_error(&err) => return Err(err),
+                Err(_) => TeamsResponse { teams: Vec::new() },
+            };
         let mut snapshots = map_concurrently(&teams.teams, |team| {
             let name = team.name.clone().unwrap_or_else(|| team.slug.clone());
             self.fetch_projects(Some(&team.id), &team.slug)
@@ -125,7 +129,6 @@ impl VercelClient {
                 .to_ascii_lowercase()
                 .cmp(&right.name.to_ascii_lowercase())
         });
-
         let mut page_view_requests = Vec::new();
         for (team_index, (team, team_slug)) in snapshots.iter().enumerate() {
             for (project_index, project) in team.projects.iter().enumerate() {
@@ -257,7 +260,12 @@ impl VercelClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().unwrap_or_default();
-            return Err(anyhow!("Vercel API {path} failed with {status}: {body}"));
+            let error = VercelApiError {
+                path: path.to_owned(),
+                status,
+                body,
+            };
+            return Err(error.into());
         }
 
         response
@@ -293,6 +301,48 @@ impl VercelClient {
             .with_context(|| format!("Failed to decode Vercel response from {path}"))
     }
 }
+
+pub(crate) fn is_token_auth_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<VercelApiError>()
+            .is_some_and(VercelApiError::is_token_auth_error)
+    })
+}
+
+#[derive(Debug)]
+struct VercelApiError {
+    path: String,
+    status: StatusCode,
+    body: String,
+}
+
+impl VercelApiError {
+    fn is_token_auth_error(&self) -> bool {
+        let body = self.body.to_ascii_lowercase();
+        (self.path == "/v2/user"
+            && matches!(
+                self.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ))
+            || (body.contains("token")
+                && (body.contains("expired")
+                    || body.contains("invalid")
+                    || body.contains("revoked")))
+    }
+}
+
+impl fmt::Display for VercelApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Vercel API {} failed with {}: {}",
+            self.path, self.status, self.body
+        )
+    }
+}
+
+impl std::error::Error for VercelApiError {}
 
 struct PageViewsRequest {
     team_index: usize,

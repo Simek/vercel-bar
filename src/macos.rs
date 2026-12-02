@@ -25,7 +25,9 @@ use crate::settings::{
     project_sort_order, settings_cancel, settings_clear, settings_save, settings_sort_changed,
     settings_visibility_changed, show_settings_modal, visibility_key,
 };
-use crate::vercel::{AppSnapshot, ProjectSnapshot, TeamSnapshot, VercelClient};
+use crate::vercel::{
+    AppSnapshot, ProjectSnapshot, TeamSnapshot, VercelClient, is_token_auth_error,
+};
 
 pub(crate) type ObjcId = *mut AnyObject;
 pub(crate) const NIL: ObjcId = std::ptr::null_mut();
@@ -322,6 +324,10 @@ unsafe fn rebuild_menu(menu: ObjcId, controller: ObjcId) {
                         cache_snapshot(snapshot.clone());
                         populate_snapshot_menu(menu, controller, snapshot);
                     }
+                    Err(err) if is_token_auth_error(&err) => {
+                        clear_snapshot_cache();
+                        populate_expired_token_menu(menu, controller);
+                    }
                     Err(err) => populate_error_menu(
                         menu,
                         controller,
@@ -385,7 +391,7 @@ unsafe fn populate_snapshot_menu(menu: ObjcId, controller: ObjcId, snapshot: App
     clear_menu(menu);
 
     if snapshot.teams.is_empty() {
-        add_static_item(menu, "No projects found for this Vercel account.");
+        add_static_item(menu, "No Vercel teams found for this token.");
     } else {
         for team in snapshot.teams {
             if is_visible(&visibility_key("team", &team.name)) {
@@ -401,6 +407,16 @@ unsafe fn populate_missing_token_menu(menu: ObjcId, controller: ObjcId) {
     set_status_icon_for_item("info.triangle.fill");
     clear_menu(menu);
     add_static_item(menu, "Add a Vercel token in Settings.");
+    add_footer_items(menu, controller);
+}
+
+unsafe fn populate_expired_token_menu(menu: ObjcId, controller: ObjcId) {
+    set_status_icon_for_item("exclamationmark.triangle.fill");
+    clear_menu(menu);
+    add_static_item(
+        menu,
+        "Vercel token expired or invalid. Update it in Settings.",
+    );
     add_footer_items(menu, controller);
 }
 
