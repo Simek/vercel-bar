@@ -7,7 +7,8 @@ use objc2::{MainThreadMarker, class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSMenu, NSStatusBar, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSAutoreleasePool, NSString};
+use objc2_core_graphics::CGColor;
+use objc2_foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString};
 use once_cell::sync::OnceCell;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -36,6 +37,7 @@ const COMMAND_MODIFIER_MASK: u64 = 1 << 20;
 
 static SNAPSHOT_CACHE: OnceCell<Mutex<Option<(Instant, AppSnapshot)>>> = OnceCell::new();
 static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
+static FAILURE_DOT_LAYER: AtomicUsize = AtomicUsize::new(0);
 static APP_MENU: AtomicUsize = AtomicUsize::new(0);
 
 macro_rules! send_void {
@@ -371,7 +373,19 @@ unsafe fn set_status_icon_for_item(symbol: &str) {
     }
 }
 
+unsafe fn set_status_icon_for_item_with_failure(symbol: &str, has_failure: bool) {
+    let status_item = STATUS_ITEM.load(Ordering::Relaxed) as ObjcId;
+    if status_item != NIL {
+        let button: ObjcId = msg_send![status_item, button];
+        set_status_icon_with_failure(button, symbol, has_failure);
+    }
+}
+
 unsafe fn set_status_icon(button: ObjcId, symbol: &str) {
+    set_status_icon_with_failure(button, symbol, false);
+}
+
+unsafe fn set_status_icon_with_failure(button: ObjcId, symbol: &str, has_failure: bool) {
     let image: ObjcId = msg_send![
         class!(NSImage),
         imageWithSystemSymbolName: ns_string(symbol),
@@ -381,13 +395,65 @@ unsafe fn set_status_icon(button: ObjcId, symbol: &str) {
         return;
     }
     send_void![button, setImage: image];
+    set_failure_dot(button, has_failure);
     send_void![button, setTitle: ns_string("")];
     send_void![button, displayIfNeeded];
     send_void![app(), updateWindows];
 }
 
+unsafe fn set_failure_dot(button: ObjcId, visible: bool) {
+    send_void![button, setWantsLayer: Bool::YES];
+    let button_layer: ObjcId = msg_send![button, layer];
+    let dot_layer = match FAILURE_DOT_LAYER.load(Ordering::Relaxed) {
+        0 => {
+            let dot_layer: ObjcId = msg_send![class!(CALayer), layer];
+            send_void![dot_layer, setCornerRadius: 2.5f64];
+            let red: ObjcId = msg_send![class!(NSColor), systemRedColor];
+            let red: *mut CGColor = Retained::into_raw(
+                (&*(red as *const AnyObject as *const objc2_app_kit::NSColor)).CGColor(),
+            );
+            send_void![dot_layer, setBackgroundColor: red];
+            send_void![button_layer, addSublayer: dot_layer];
+            FAILURE_DOT_LAYER.store(dot_layer as usize, Ordering::Relaxed);
+            dot_layer
+        }
+        layer => layer as ObjcId,
+    };
+    let bounds: NSRect = msg_send![button, bounds];
+    let image: ObjcId = msg_send![button, image];
+    let image_size: NSSize = msg_send![image, size];
+    let dot_size = 5.0;
+    send_void![
+        dot_layer,
+        setFrame: NSRect::new(
+            NSPoint::new(
+                bounds.origin.x + (bounds.size.width + image_size.width) / 2.0 - dot_size + 2.0,
+                bounds.origin.y + (bounds.size.height + image_size.height) / 2.0 - dot_size - 10.0
+            ),
+            NSSize::new(dot_size, dot_size)
+        )
+    ];
+    send_void![
+        dot_layer,
+        setHidden: if visible { Bool::NO } else { Bool::YES }
+    ];
+}
+
 unsafe fn populate_snapshot_menu(menu: ObjcId, controller: ObjcId, snapshot: AppSnapshot) {
-    set_status_icon_for_item("triangle.fill");
+    let has_failure = snapshot.teams.iter().any(|team| {
+        let team_visible = is_visible(&visibility_key("team", &team.name));
+        team.projects.iter().any(|project| {
+            project_has_visible_failure(
+                team_visible,
+                is_visible(&visibility_key(
+                    "project",
+                    &format!("{}::{}", team.name, project.name),
+                )),
+                &project.latest_status,
+            )
+        })
+    });
+    set_status_icon_for_item_with_failure("triangle.fill", has_failure);
     clear_menu(menu);
 
     if snapshot.teams.is_empty() {
@@ -401,6 +467,14 @@ unsafe fn populate_snapshot_menu(menu: ObjcId, controller: ObjcId, snapshot: App
     }
 
     add_footer_items(menu, controller);
+}
+
+fn project_has_visible_failure(
+    team_visible: bool,
+    project_visible: bool,
+    status: &crate::vercel::DeploymentStatus,
+) -> bool {
+    team_visible && project_visible && *status == crate::vercel::DeploymentStatus::Failed
 }
 
 unsafe fn populate_missing_token_menu(menu: ObjcId, controller: ObjcId) {
